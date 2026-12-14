@@ -1,0 +1,204 @@
+package com.owlmod.entity;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.syncher.EntityDataAccessor;
+import net.minecraft.network.syncher.EntityDataSerializers;
+import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.AnimationState;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.FlyingAnimal;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.MobSpawnType;
+import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.control.FlyingMoveControl;
+import net.minecraft.world.entity.ai.goal.FloatGoal;
+import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
+import net.minecraft.world.entity.ai.goal.PanicGoal;
+import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
+import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomFlyingGoal;
+import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomStrollGoal;
+import net.minecraft.world.entity.ai.navigation.FlyingPathNavigation;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.ServerLevelAccessor;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.pathfinder.PathType;
+
+public class OwlEntity extends PathfinderMob implements FlyingAnimal {
+
+    private static final EntityDataAccessor<Boolean> DATA_SLEEPING =
+            SynchedEntityData.defineId(OwlEntity.class, EntityDataSerializers.BOOLEAN);
+
+    // Duracion (en ticks) de las animaciones "especiales" (2.1667s y 2.625s)
+    private static final int PREEN_TICKS = 44;
+    private static final int HOP_TICKS = 53;
+
+    // Estados de animacion (solo se actualizan en el cliente)
+    public final AnimationState idleState = new AnimationState();
+    public final AnimationState flyState = new AnimationState();
+    public final AnimationState sleepState = new AnimationState();
+    public final AnimationState preenState = new AnimationState();   // "anotheranimation"
+    public final AnimationState hopState = new AnimationState();     // "otheranimation"
+    private int actionTicks = 0;
+    private int airTicks = 0;
+
+    public OwlEntity(EntityType<? extends OwlEntity> type, Level level) {
+        super(type, level);
+        this.moveControl = new FlyingMoveControl(this, 10, false);
+        this.setPathfindingMalus(PathType.DANGER_FIRE, -1.0F);
+        this.setPathfindingMalus(PathType.DAMAGE_FIRE, -1.0F);
+    }
+
+    public static AttributeSupplier.Builder createAttributes() {
+        return Mob.createMobAttributes()
+                .add(Attributes.MAX_HEALTH, 10.0)
+                .add(Attributes.FLYING_SPEED, 0.5)
+                .add(Attributes.MOVEMENT_SPEED, 0.2);
+    }
+
+    /** Solo aparece de noche. */
+    public static boolean checkOwlSpawnRules(EntityType<OwlEntity> type, ServerLevelAccessor level,
+                                             MobSpawnType spawnType, BlockPos pos, RandomSource random) {
+        long time = level.dayTime() % 24000L;
+        boolean night = time >= 13000L && time < 23000L;
+        return night && Mob.checkMobSpawnRules(type, level, spawnType, pos, random);
+    }
+
+    @Override
+    protected PathNavigation createNavigation(Level level) {
+        FlyingPathNavigation nav = new FlyingPathNavigation(this, level);
+        nav.setCanOpenDoors(false);
+        nav.setCanFloat(true);
+        nav.setCanPassDoors(true);
+        return nav;
+    }
+
+    @Override
+    protected void registerGoals() {
+        this.goalSelector.addGoal(0, new FloatGoal(this));
+        this.goalSelector.addGoal(1, new PanicGoal(this, 1.25));
+        this.goalSelector.addGoal(2, new OwlSleepGoal(this));
+        this.goalSelector.addGoal(3, new OwlLandGoal(this));
+        this.goalSelector.addGoal(4, new WaterAvoidingRandomFlyingGoal(this, 1.0));
+        this.goalSelector.addGoal(5, new WaterAvoidingRandomStrollGoal(this, 0.8, 0.05F));
+        this.goalSelector.addGoal(6, new LookAtPlayerGoal(this, Player.class, 6.0F));
+        this.goalSelector.addGoal(7, new RandomLookAroundGoal(this));
+    }
+
+    // ---------- estado de sueno (sincronizado servidor -> cliente) ----------
+    @Override
+    protected void defineSynchedData(SynchedEntityData.Builder builder) {
+        super.defineSynchedData(builder);
+        builder.define(DATA_SLEEPING, false);
+    }
+
+    public boolean isOwlSleeping() {
+        return this.entityData.get(DATA_SLEEPING);
+    }
+
+    public void setOwlSleeping(boolean sleeping) {
+        this.entityData.set(DATA_SLEEPING, sleeping);
+    }
+
+    @Override
+    public boolean hurt(DamageSource source, float amount) {
+        if (!this.level().isClientSide && this.isOwlSleeping()) {
+            this.setOwlSleeping(false);
+        }
+        return super.hurt(source, amount);
+    }
+
+    // ---------- vuelo ----------
+    @Override
+    public boolean isFlying() {
+        return !this.onGround();
+    }
+
+    @Override
+    public boolean causeFallDamage(float fallDistance, float multiplier, DamageSource source) {
+        return false;
+    }
+
+    @Override
+    protected void checkFallDamage(double y, boolean onGround, BlockState state, BlockPos pos) {
+    }
+
+    // ---------- animaciones (cliente) ----------
+    @Override
+    public void tick() {
+        super.tick();
+        if (this.level().isClientSide) {
+            this.setupAnimationStates();
+        }
+    }
+
+    private void setupAnimationStates() {
+        boolean asleep = this.isOwlSleeping();
+
+        if (this.onGround() || this.isInWater()) {
+            this.airTicks = 0;
+        } else {
+            this.airTicks++;
+        }
+        boolean flying = this.airTicks > 3 && !asleep;
+        boolean moving = this.walkAnimation.speed() > 0.02F;
+
+        if (asleep) this.sleepState.startIfStopped(this.tickCount); else this.sleepState.stop();
+        if (flying) this.flyState.startIfStopped(this.tickCount); else this.flyState.stop();
+
+        if (asleep || flying || moving) {
+            this.actionTicks = 0;
+            this.preenState.stop();
+            this.hopState.stop();
+            this.idleState.stop();
+            return;
+        }
+
+        // Posado y despierto: a veces se acicala o da un saltito
+        if (this.actionTicks > 0) {
+            this.actionTicks--;
+            if (this.actionTicks == 0) {
+                this.preenState.stop();
+                this.hopState.stop();
+            }
+        } else if (this.random.nextInt(250) == 0) {
+            if (this.random.nextBoolean()) {
+                this.preenState.start(this.tickCount);
+                this.actionTicks = PREEN_TICKS;
+            } else {
+                this.hopState.start(this.tickCount);
+                this.actionTicks = HOP_TICKS;
+            }
+        }
+
+        if (this.actionTicks == 0) this.idleState.startIfStopped(this.tickCount); else this.idleState.stop();
+    }
+
+    // ---------- sonidos (de loro, cambialos por los tuyos cuando tengas) ----------
+    @Override
+    protected SoundEvent getAmbientSound() {
+        return this.isOwlSleeping() ? null : SoundEvents.PARROT_AMBIENT;
+    }
+
+    @Override
+    protected SoundEvent getHurtSound(DamageSource source) {
+        return SoundEvents.PARROT_HURT;
+    }
+
+    @Override
+    protected SoundEvent getDeathSound() {
+        return SoundEvents.PARROT_DEATH;
+    }
+
+    @Override
+    protected void playStepSound(BlockPos pos, BlockState state) {
+        this.playSound(SoundEvents.PARROT_STEP, 0.15F, 1.0F);
+    }
+}
