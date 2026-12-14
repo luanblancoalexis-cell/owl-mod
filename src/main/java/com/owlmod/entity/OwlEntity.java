@@ -1,19 +1,24 @@
 package com.owlmod.entity;
 
+import com.owlmod.OwlMod;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
+import net.minecraft.tags.TagKey;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.AnimationState;
 import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.entity.animal.FlyingAnimal;
+import net.minecraft.world.entity.FlyingAnimal;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobSpawnType;
 import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.control.FlyingMoveControl;
@@ -25,6 +30,7 @@ import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomFlyingGoal;
 import net.minecraft.world.entity.ai.goal.WaterAvoidingRandomStrollGoal;
 import net.minecraft.world.entity.ai.navigation.FlyingPathNavigation;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerLevelAccessor;
@@ -49,6 +55,14 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
     private int actionTicks = 0;
     private int airTicks = 0;
 
+    /** Presas del buho: ver data/owlmod/tags/entity_type/owl_prey.json (ademas, cualquier animal bebe). */
+    public static final TagKey<EntityType<?>> PREY_TAG =
+            TagKey.create(Registries.ENTITY_TYPE, OwlMod.id("owl_prey"));
+
+    // Rencor: jugador que le pego al buho (solo servidor)
+    private Player grudge;
+    private long grudgeCooldownEnd = 0L;
+
     public OwlEntity(EntityType<? extends OwlEntity> type, Level level) {
         super(type, level);
         this.moveControl = new FlyingMoveControl(this, 10, false);
@@ -60,7 +74,8 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
         return Mob.createMobAttributes()
                 .add(Attributes.MAX_HEALTH, 10.0)
                 .add(Attributes.FLYING_SPEED, 0.5)
-                .add(Attributes.MOVEMENT_SPEED, 0.2);
+                .add(Attributes.MOVEMENT_SPEED, 0.2)
+                .add(Attributes.ATTACK_DAMAGE, 1.0);
     }
 
     /** Solo aparece de noche. */
@@ -83,13 +98,35 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
     @Override
     protected void registerGoals() {
         this.goalSelector.addGoal(0, new FloatGoal(this));
-        this.goalSelector.addGoal(1, new PanicGoal(this, 1.25));
-        this.goalSelector.addGoal(2, new OwlSleepGoal(this));
-        this.goalSelector.addGoal(3, new OwlLandGoal(this));
-        this.goalSelector.addGoal(4, new WaterAvoidingRandomFlyingGoal(this, 1.0));
-        this.goalSelector.addGoal(5, new WaterAvoidingRandomStrollGoal(this, 0.8, 0.05F));
-        this.goalSelector.addGoal(6, new LookAtPlayerGoal(this, Player.class, 6.0F));
-        this.goalSelector.addGoal(7, new RandomLookAroundGoal(this));
+        this.goalSelector.addGoal(1, new OwlRetaliateGoal(this));
+        this.goalSelector.addGoal(2, new PanicGoal(this, 1.25));
+        this.goalSelector.addGoal(3, new OwlHuntGoal(this));
+        this.goalSelector.addGoal(4, new OwlSleepGoal(this));
+        this.goalSelector.addGoal(5, new OwlLandGoal(this));
+        this.goalSelector.addGoal(6, new WaterAvoidingRandomFlyingGoal(this, 1.0));
+        this.goalSelector.addGoal(7, new WaterAvoidingRandomStrollGoal(this, 0.8, 0.05F));
+        this.goalSelector.addGoal(8, new LookAtPlayerGoal(this, Player.class, 6.0F));
+        this.goalSelector.addGoal(9, new RandomLookAroundGoal(this));
+    }
+
+    // ---------- presas y rencor ----------
+    public boolean isPrey(LivingEntity e) {
+        if (e == this || !e.isAlive() || e.isPassenger() || e.isVehicle()) return false;
+        if (e instanceof Player || e instanceof OwlEntity) return false;
+        if (e.hasCustomName()) return false;                          // mascotas con nametag: a salvo
+        if (e instanceof TamableAnimal t && t.isTame()) return false; // mascotas domesticadas: a salvo
+        if (e.getType().is(PREY_TAG)) return true;
+        return e instanceof Animal && e.isBaby();                     // crias de cualquier animal
+    }
+
+    public Player getGrudge() {
+        return this.grudge;
+    }
+
+    /** Termina el rencor y no vuelve a atacar a nadie durante cooldownTicks. */
+    public void clearGrudge(int cooldownTicks) {
+        this.grudge = null;
+        this.grudgeCooldownEnd = this.level().getGameTime() + cooldownTicks;
     }
 
     // ---------- estado de sueno (sincronizado servidor -> cliente) ----------
@@ -112,7 +149,18 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
         if (!this.level().isClientSide && this.isOwlSleeping()) {
             this.setOwlSleeping(false);
         }
-        return super.hurt(source, amount);
+        boolean result = super.hurt(source, amount);
+        if (result && !this.level().isClientSide && this.isAlive()) {
+            if (this.isVehicle()) {
+                this.ejectPassengers(); // suelta la presa
+            }
+            if (source.getEntity() instanceof Player p && !p.isSpectator()
+                    && this.grudge == null
+                    && this.level().getGameTime() >= this.grudgeCooldownEnd) {
+                this.grudge = p;
+            }
+        }
+        return result;
     }
 
     // ---------- vuelo ----------
@@ -142,13 +190,15 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
     private void setupAnimationStates() {
         boolean asleep = this.isOwlSleeping();
 
-        if (this.onGround() || this.isInWater()) {
+        boolean onPlayer = this.isPassenger() && this.getVehicle() instanceof Player;
+        if ((this.onGround() && !this.isPassenger()) || this.isInWater()) {
             this.airTicks = 0;
         } else {
             this.airTicks++;
         }
-        boolean flying = this.airTicks > 3 && !asleep;
-        boolean moving = this.walkAnimation.speed() > 0.02F;
+        // subido a un jugador: aletea mientras ataca
+        boolean flying = (this.airTicks > 3 || onPlayer) && !asleep;
+        boolean moving = !this.isPassenger() && this.walkAnimation.speed() > 0.02F;
 
         if (asleep) this.sleepState.startIfStopped(this.tickCount); else this.sleepState.stop();
         if (flying) this.flyState.startIfStopped(this.tickCount); else this.flyState.stop();

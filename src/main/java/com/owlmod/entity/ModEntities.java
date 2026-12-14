@@ -11,6 +11,7 @@ public class ModEntities {
             BuiltInRegistries.ENTITY_TYPE, OwlMod.id("owl"),
             EntityType.Builder.of(OwlEntity::new, MobCategory.AMBIENT)
                     .sized(0.6F, 1.1F)
+                    .passengerAttachments(-0.35F)
                     .clientTrackingRange(8)
                     .build("owl"));
 }
