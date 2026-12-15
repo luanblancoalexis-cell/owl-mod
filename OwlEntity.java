@@ -151,8 +151,9 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
         }
         boolean result = super.hurt(source, amount);
         if (result && !this.level().isClientSide && this.isAlive()) {
-            if (this.isVehicle()) {
-                this.ejectPassengers(); // suelta la presa
+            // Solo suelta a la presa si lo ataca una entidad (jugador, mob...); el resto del dano no la afloja
+            if (this.isVehicle() && source.getEntity() != null) {
+                this.ejectPassengers();
             }
             if (source.getEntity() instanceof Player p && !p.isSpectator()
                     && this.grudge == null
