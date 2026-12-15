@@ -61,7 +61,6 @@ public class OwlRetaliateGoal extends Goal {
         target = owl.getGrudge();
         phase = Phase.CHARGE;
         timer = CHARGE_TIMEOUT;
-        owl.ejectPassengers();
         owl.getNavigation().stop();
         owl.playSound(SoundEvents.PHANTOM_SWOOP, 1.0F, 1.0F);
     }

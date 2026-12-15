@@ -36,6 +36,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerLevelAccessor;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.PathType;
+import net.minecraft.world.phys.Vec3;
 
 public class OwlEntity extends PathfinderMob implements FlyingAnimal {
 
@@ -62,6 +63,14 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
     // Rencor: jugador que le pego al buho (solo servidor)
     private Player grudge;
     private long grudgeCooldownEnd = 0L;
+
+    // Presa sujeta entre las patas (solo servidor). La sujecion es "a prueba de todo":
+    // se re-monta y se fuerza su posicion en cada tick, sin importar lo que le pase al buho.
+    private static final int HOLD_MAX_TICKS = 600;   // si ningun goal la mata, la mata a los 30s
+    private static final int DEAD_HOLD_TICKS = 25;   // sostiene el cadaver durante su animacion de muerte
+    private LivingEntity heldPrey;
+    private int heldTicks = 0;
+    private int heldDeadTicks = 0;
 
     public OwlEntity(EntityType<? extends OwlEntity> type, Level level) {
         super(type, level);
@@ -119,6 +128,67 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
         return e instanceof Animal && e.isBaby();                     // crias de cualquier animal
     }
 
+    // ---------- presa sujeta ----------
+    public LivingEntity getHeldPrey() {
+        return this.heldPrey;
+    }
+
+    /** Agarra a la presa. Desde aqui no la suelta hasta que muere (o muere el buho). */
+    public boolean holdPrey(LivingEntity prey) {
+        prey.startRiding(this, true);
+        this.heldPrey = prey;
+        this.heldTicks = 0;
+        this.heldDeadTicks = 0;
+        return true;
+    }
+
+    /** Mata a la presa sin soltarla. Si no se deja matar, la suelta. */
+    public void killHeldPrey() {
+        if (this.heldPrey != null && this.heldPrey.isAlive()) {
+            this.heldPrey.hurt(this.damageSources().mobAttack(this), 1000.0F);
+            if (this.heldPrey.isAlive()) releasePrey();
+        }
+    }
+
+    public void releasePrey() {
+        if (this.heldPrey != null && this.heldPrey.getVehicle() == this) {
+            this.heldPrey.stopRiding();
+        }
+        this.heldPrey = null;
+    }
+
+    private void tickHeldPrey() {
+        LivingEntity prey = this.heldPrey;
+        if (prey == null) return;
+        if (prey.isRemoved()) { this.heldPrey = null; return; }
+
+        if (prey.isAlive()) {
+            if (++this.heldTicks >= HOLD_MAX_TICKS) {
+                killHeldPrey();
+                return;
+            }
+        } else if (++this.heldDeadTicks > DEAD_HOLD_TICKS) {
+            releasePrey();
+            return;
+        }
+
+        // Re-monta si algo la desmonto y, pase lo que pase, la clava a las patas.
+        if (prey.getVehicle() != this) {
+            prey.startRiding(this, true);
+        }
+        if (prey.getVehicle() != this) {
+            prey.setPos(this.getX(), this.getY() - 0.35, this.getZ());
+        }
+        prey.setDeltaMovement(Vec3.ZERO);
+        prey.fallDistance = 0.0F;
+    }
+
+    @Override
+    public void die(DamageSource source) {
+        releasePrey(); // si matan al buho, suelta a la presa
+        super.die(source);
+    }
+
     public Player getGrudge() {
         return this.grudge;
     }
@@ -151,10 +221,6 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
         }
         boolean result = super.hurt(source, amount);
         if (result && !this.level().isClientSide && this.isAlive()) {
-            // Solo suelta a la presa si lo ataca una entidad (jugador, mob...); el resto del dano no la afloja
-            if (this.isVehicle() && source.getEntity() != null) {
-                this.ejectPassengers();
-            }
             if (source.getEntity() instanceof Player p && !p.isSpectator()
                     && this.grudge == null
                     && this.level().getGameTime() >= this.grudgeCooldownEnd) {
@@ -185,6 +251,8 @@ public class OwlEntity extends PathfinderMob implements FlyingAnimal {
         super.tick();
         if (this.level().isClientSide) {
             this.setupAnimationStates();
+        } else {
+            this.tickHeldPrey();
         }
     }
 

@@ -32,7 +32,6 @@ public class OwlHuntGoal extends Goal {
     private static final int CARRY_TIMEOUT = 240;      // si no logra subir, sigue igual a los 12s
     private static final int SQUEEZE_TICKS = 30;       // 1.5s apretandola en el aire antes de matarla
     private static final int RELEASE_TICKS = 25;       // sostiene el cadaver durante su animacion de muerte
-    private static final int MAX_REGRABS = 40;         // reintentos de agarre si la presa se escurre
     private static final int COOLDOWN_MIN = 400;       // espera entre cazas (20s ...
     private static final int COOLDOWN_EXTRA = 400;     // ... hasta 40s)
     private static final int ABORT_COOLDOWN = 100;
@@ -43,7 +42,6 @@ public class OwlHuntGoal extends Goal {
     private boolean finished;
     private int timer;
     private int lostSight;
-    private int regrabs;
     private int scanDelay;
 
     // CARRY
@@ -67,6 +65,11 @@ public class OwlHuntGoal extends Goal {
 
     @Override
     public boolean canUse() {
+        LivingEntity held = owl.getHeldPrey();
+        if (held != null && held.isAlive()) { // ya lleva una presa (fue interrumpido): la retoma
+            this.prey = held;
+            return true;
+        }
         Level level = owl.level();
         if (level.isDay() || owl.isOwlSleeping() || owl.getGrudge() != null) return false;
         if (owl.isVehicle() || owl.isPassenger()) return false;
@@ -101,19 +104,24 @@ public class OwlHuntGoal extends Goal {
     @Override
     public void start() {
         finished = false;
+        if (owl.getHeldPrey() == prey) {
+            phase = Phase.CARRY;
+            timer = CARRY_TIMEOUT;
+            riseTargetY = owl.getY() + CARRY_HEIGHT;
+            lastY = owl.getY();
+            stuckTicks = 0;
+            sidestepTicks = 0;
+            return;
+        }
         phase = Phase.FOCUS;
         timer = FOCUS_MIN_TICKS + owl.getRandom().nextInt(FOCUS_EXTRA_TICKS);
         lostSight = 0;
-        regrabs = 0;
         owl.getNavigation().stop();
     }
 
     @Override
     public void stop() {
-        // si sigue agarrada (interrumpido), la suelta
-        if (prey != null && prey.getVehicle() == owl) {
-            prey.stopRiding();
-        }
+        // Si lleva una presa, NO la suelta: el buho la sigue sujetando (OwlEntity.tickHeldPrey)
         prey = null;
         phase = null;
         owl.getNavigation().stop();
@@ -151,17 +159,9 @@ public class OwlHuntGoal extends Goal {
 
     // ---------- agarre ----------
 
-    /** Mantiene a la presa sujeta: si se escurre, la vuelve a agarrar. false = la perdio. */
+    /** La sujecion la garantiza OwlEntity; aqui solo se comprueba que sigue llevandola. */
     private boolean keepGrip() {
-        if (prey.getVehicle() != owl) {
-            if (!prey.isAlive() || ++regrabs > MAX_REGRABS
-                    || owl.distanceToSqr(prey) > 16.0 || !prey.startRiding(owl, true)) {
-                return false;
-            }
-        }
-        prey.setDeltaMovement(Vec3.ZERO);
-        prey.fallDistance = 0.0F;
-        return true;
+        return prey.isAlive() && owl.getHeldPrey() == prey;
     }
 
     private void hover() {
@@ -197,18 +197,14 @@ public class OwlHuntGoal extends Goal {
     }
 
     private void grab() {
-        if (prey.startRiding(owl, true)) {
-            phase = Phase.CARRY;
-            timer = CARRY_TIMEOUT;
-            riseTargetY = owl.getY() + CARRY_HEIGHT;
-            lastY = owl.getY();
-            stuckTicks = 0;
-            sidestepTicks = 0;
-            regrabs = 0;
-            owl.playSound(SoundEvents.PHANTOM_BITE, 1.0F, 1.2F);
-        } else {
-            abort();
-        }
+        owl.holdPrey(prey);
+        phase = Phase.CARRY;
+        timer = CARRY_TIMEOUT;
+        riseTargetY = owl.getY() + CARRY_HEIGHT;
+        lastY = owl.getY();
+        stuckTicks = 0;
+        sidestepTicks = 0;
+        owl.playSound(SoundEvents.PHANTOM_BITE, 1.0F, 1.2F);
     }
 
     private void tickCarry() {
@@ -247,7 +243,7 @@ public class OwlHuntGoal extends Goal {
         if (!keepGrip()) { abort(); return; }
         hover();
         if (--timer <= 0) {
-            prey.hurt(owl.damageSources().mobAttack(owl), 1000.0F);
+            owl.killHeldPrey();
             owl.playSound(SoundEvents.PHANTOM_BITE, 1.0F, 0.8F);
             owl.heal(1.0F);
             phase = Phase.RELEASE;
@@ -258,11 +254,7 @@ public class OwlHuntGoal extends Goal {
     /** Sigue sosteniendo el cadaver mientras dura su animacion de muerte. */
     private void tickRelease() {
         hover();
-        if (prey.getVehicle() == owl) {
-            prey.setDeltaMovement(Vec3.ZERO);
-            prey.fallDistance = 0.0F;
-        }
-        if (--timer <= 0 || prey.isRemoved() || prey.getVehicle() != owl) {
+        if (--timer <= 0 || prey.isRemoved() || owl.getHeldPrey() != prey) {
             finish();
         }
     }
